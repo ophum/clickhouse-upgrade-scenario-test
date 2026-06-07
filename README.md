@@ -66,10 +66,13 @@ go run . generate-fixtures
 - INSERT しながら `clickhouse-01` を再作成し、起動を待ってから `clickhouse-02` を再作成する。
 - INSERT しながら `keeper-01`、`keeper-02`、`keeper-03` を1台ずつ再作成する。
 - INSERT しながら `clickhouse-01`、`clickhouse-02` を upgrade 先 image で1台ずつ再作成する。
+- INSERT しながら `keeper-01`、`keeper-02`、`keeper-03` を upgrade 先 image で1台ずつ再作成する。
 
 container の再作成では `docker stop --timeout 60` で graceful stop し、container を削除して、5秒待ってから再起動します。
 
 INSERT の latency は count、min、max、avg を出力します。retry 回数も出力します。
+
+ClickHouse server と Keeper のログは stdout/stderr に出力されるため、`docker logs` で確認できます。
 
 ## テスト用テーブル
 

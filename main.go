@@ -162,6 +162,7 @@ func clickhouseService(wd, image, name, httpPort, nativePort string) service {
 			"-p", httpPort,
 			"-p", nativePort,
 			"-v", bind(wd, "config/clickhouse/config.d/cluster.xml", "/etc/clickhouse-server/config.d/cluster.xml"),
+			"-v", bind(wd, "config/clickhouse/config.d/logger.xml", "/etc/clickhouse-server/config.d/logger.xml"),
 			"-v", bind(wd, "config/clickhouse/users.d/default.xml", "/etc/clickhouse-server/users.d/default.xml"),
 			"-v", bind(wd, "config/clickhouse/"+name+"/macros.xml", "/etc/clickhouse-server/config.d/macros.xml"),
 			"-v", data+":/var/lib/clickhouse",
@@ -472,6 +473,9 @@ func runScenarios(ctx context.Context, conn clickhouse.Conn, wd, image, upgradeI
 	if err := scenarioInsertWhileVersionUpgrade(ctx, conn, wd, upgradeImage); err != nil {
 		return err
 	}
+	if err := scenarioInsertWhileKeeperVersionUpgrade(ctx, conn, wd, upgradeImage); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -743,6 +747,76 @@ func scenarioInsertWhileVersionUpgrade(ctx context.Context, conn clickhouse.Conn
 		return err
 	}
 	fmt.Printf("scenario success: %d inserts completed while upgrading clickhouse containers to %s, %d retries\n", atomic.LoadUint64(&succeeded), upgradeImage, atomic.LoadUint64(&retried))
+	return nil
+}
+
+func scenarioInsertWhileKeeperVersionUpgrade(ctx context.Context, conn clickhouse.Conn, wd, upgradeImage string) error {
+	fmt.Println("scenario start: insert while upgrading keeper-01 then keeper-02 then keeper-03 to", upgradeImage)
+
+	insertCtx, stopInserts := context.WithCancel(ctx)
+	defer stopInserts()
+
+	baseID := uint64(time.Now().UnixNano())
+	var attempted uint64
+	var retried uint64
+	var succeeded uint64
+	var stats latencyStats
+	defer stats.print("keeper version upgrade insert latency")
+
+	g, groupCtx := errgroup.WithContext(ctx)
+
+	for workerID := range 10 {
+		g.Go(func() error {
+			for {
+				select {
+				case <-insertCtx.Done():
+					return nil
+				case <-groupCtx.Done():
+					return nil
+				default:
+				}
+
+				seq := atomic.AddUint64(&attempted, 1)
+				id := baseID + seq
+				start := time.Now()
+				attempts, err := execInsertWithRetry(
+					ctx,
+					conn,
+					"clickhouse-01->clickhouse-02",
+					"INSERT INTO upgrade_test.events (id, message) VALUES (?, ?)",
+					id,
+					fmt.Sprintf("scenario_insert_while_keeper_version_upgrade:worker=%d:seq=%d", workerID, seq),
+				)
+				stats.record(time.Since(start))
+				if attempts > 1 {
+					atomic.AddUint64(&retried, uint64(attempts-1))
+				}
+				if err != nil {
+					return fmt.Errorf("worker %d insert failed at seq %d after %d attempts: %w", workerID, seq, attempts, err)
+				}
+				atomic.AddUint64(&succeeded, 1)
+			}
+		})
+	}
+
+	g.Go(func() error {
+		defer stopInserts()
+
+		for _, svc := range keeperServices(wd, upgradeImage) {
+			if err := recreateKeeper(ctx, svc, 5*time.Second); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Printf("scenario success: %d inserts completed while upgrading keeper containers to %s, %d retries\n", atomic.LoadUint64(&succeeded), upgradeImage, atomic.LoadUint64(&retried))
 	return nil
 }
 
