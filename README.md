@@ -29,7 +29,13 @@ go run .
 使用する ClickHouse image を変更する場合:
 
 ```sh
-CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:25.5 go run .
+CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:25.3 go run .
+```
+
+バージョン変更シナリオで使用する upgrade 先 image を変更する場合:
+
+```sh
+CLICKHOUSE_UPGRADE_IMAGE=clickhouse/clickhouse-server:26.3 go run .
 ```
 
 ## 停止と削除
@@ -59,6 +65,7 @@ go run . generate-fixtures
 - 10 worker で 10秒間 INSERT する。
 - INSERT しながら `clickhouse-01` を再作成し、起動を待ってから `clickhouse-02` を再作成する。
 - INSERT しながら `keeper-01`、`keeper-02`、`keeper-03` を1台ずつ再作成する。
+- INSERT しながら `clickhouse-01`、`clickhouse-02` を upgrade 先 image で1台ずつ再作成する。
 
 container の再作成では `docker stop --timeout 60` で graceful stop し、container を削除して、5秒待ってから再起動します。
 

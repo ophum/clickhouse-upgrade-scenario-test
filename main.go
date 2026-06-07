@@ -23,13 +23,14 @@ import (
 )
 
 const (
-	defaultFixturePath = "fixtures/events.tsv"
-	defaultFixtureRows = 10000
-	defaultFixtureSeed = 1
-	defaultImage       = "clickhouse/clickhouse-server:25.5"
-	insertRetryDelay   = 250 * time.Millisecond
-	insertRetryMax     = 20
-	netName            = "clickhouse-upgrade-scenario-test"
+	defaultFixturePath  = "fixtures/events.tsv"
+	defaultFixtureRows  = 10000
+	defaultFixtureSeed  = 1
+	defaultImage        = "clickhouse/clickhouse-server:25.3"
+	defaultUpgradeImage = "clickhouse/clickhouse-server:26.3"
+	insertRetryDelay    = 250 * time.Millisecond
+	insertRetryMax      = 20
+	netName             = "clickhouse-upgrade-scenario-test"
 )
 
 type service struct {
@@ -89,6 +90,7 @@ func up() error {
 		return err
 	}
 	image := getenv("CLICKHOUSE_IMAGE", defaultImage)
+	upgradeImage := getenv("CLICKHOUSE_UPGRADE_IMAGE", defaultUpgradeImage)
 
 	_ = docker("network", "create", netName)
 	keepers := keeperServices(wd, image)
@@ -107,7 +109,7 @@ func up() error {
 		}
 	}
 
-	return setupAndRunScenarios(wd, image)
+	return setupAndRunScenarios(wd, image, upgradeImage)
 }
 
 func down() error {
@@ -282,7 +284,7 @@ func generateFixtures(path string, rows int, seed int64) error {
 	return nil
 }
 
-func setupAndRunScenarios(wd, image string) error {
+func setupAndRunScenarios(wd, image, upgradeImage string) error {
 	ctx := context.Background()
 	conn, err := openClickHouse()
 	if err != nil {
@@ -299,7 +301,7 @@ func setupAndRunScenarios(wd, image string) error {
 	if err := loadFixtures(ctx, conn, defaultFixturePath); err != nil {
 		return err
 	}
-	return runScenarios(ctx, conn, wd, image)
+	return runScenarios(ctx, conn, wd, image, upgradeImage)
 }
 
 func openClickHouse() (clickhouse.Conn, error) {
@@ -457,7 +459,7 @@ func isRetryableInsertError(ctx context.Context, err error) bool {
 		strings.Contains(msg, "use of closed network connection")
 }
 
-func runScenarios(ctx context.Context, conn clickhouse.Conn, wd, image string) error {
+func runScenarios(ctx context.Context, conn clickhouse.Conn, wd, image, upgradeImage string) error {
 	if err := scenarioInsertFor10SecondsAllSuccess(ctx, conn); err != nil {
 		return err
 	}
@@ -465,6 +467,9 @@ func runScenarios(ctx context.Context, conn clickhouse.Conn, wd, image string) e
 		return err
 	}
 	if err := scenarioInsertWhileKeeperRollingRestart(ctx, conn, wd, image); err != nil {
+		return err
+	}
+	if err := scenarioInsertWhileVersionUpgrade(ctx, conn, wd, upgradeImage); err != nil {
 		return err
 	}
 	return nil
@@ -667,6 +672,77 @@ func scenarioInsertWhileKeeperRollingRestart(ctx context.Context, conn clickhous
 		return err
 	}
 	fmt.Printf("scenario success: %d inserts completed while recreating keeper containers, %d retries\n", atomic.LoadUint64(&succeeded), atomic.LoadUint64(&retried))
+	return nil
+}
+
+func scenarioInsertWhileVersionUpgrade(ctx context.Context, conn clickhouse.Conn, wd, upgradeImage string) error {
+	fmt.Println("scenario start: insert while upgrading clickhouse-01 then clickhouse-02 to", upgradeImage)
+
+	insertCtx, stopInserts := context.WithCancel(ctx)
+	defer stopInserts()
+
+	baseID := uint64(time.Now().UnixNano())
+	var attempted uint64
+	var retried uint64
+	var succeeded uint64
+	var stats latencyStats
+	defer stats.print("version upgrade insert latency")
+
+	g, groupCtx := errgroup.WithContext(ctx)
+
+	for workerID := range 10 {
+		g.Go(func() error {
+			for {
+				select {
+				case <-insertCtx.Done():
+					return nil
+				case <-groupCtx.Done():
+					return nil
+				default:
+				}
+
+				seq := atomic.AddUint64(&attempted, 1)
+				id := baseID + seq
+				start := time.Now()
+				attempts, err := execInsertWithRetry(
+					ctx,
+					conn,
+					"clickhouse-01->clickhouse-02",
+					"INSERT INTO upgrade_test.events (id, message) VALUES (?, ?)",
+					id,
+					fmt.Sprintf("scenario_insert_while_version_upgrade:worker=%d:seq=%d", workerID, seq),
+				)
+				stats.record(time.Since(start))
+				if attempts > 1 {
+					atomic.AddUint64(&retried, uint64(attempts-1))
+				}
+				if err != nil {
+					return fmt.Errorf("worker %d insert failed at seq %d after %d attempts: %w", workerID, seq, attempts, err)
+				}
+				atomic.AddUint64(&succeeded, 1)
+			}
+		})
+	}
+
+	g.Go(func() error {
+		defer stopInserts()
+
+		if err := recreateClickHouse(ctx, clickhouseService(wd, upgradeImage, "clickhouse-01", "8123:8123", "9000:9000"), "localhost:9000", 5*time.Second); err != nil {
+			return err
+		}
+		if err := recreateClickHouse(ctx, clickhouseService(wd, upgradeImage, "clickhouse-02", "8124:8123", "9001:9000"), "localhost:9001", 5*time.Second); err != nil {
+			return err
+		}
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Printf("scenario success: %d inserts completed while upgrading clickhouse containers to %s, %d retries\n", atomic.LoadUint64(&succeeded), upgradeImage, atomic.LoadUint64(&retried))
 	return nil
 }
 
